@@ -13,7 +13,7 @@ internal readonly record struct TextAppearance(int Density, int Brightness)
     public const int MaximumBrightness = 120;
 
     public bool AppliesTo(ReadingPalette palette) =>
-        palette != ReadingPalette.Original && (Density > 0 || Brightness != StandardBrightness);
+        Density > 0 || (palette != ReadingPalette.Original && Brightness != StandardBrightness);
 }
 
 internal static class PaletteRenderer
@@ -24,11 +24,22 @@ internal static class PaletteRenderer
     public static unsafe Bitmap CreateBitmap(PageRaster page, ReadingPalette palette, TextAppearance appearance, CancellationToken token)
     {
         byte[] pixels = page.Pixels;
-        if (palette != ReadingPalette.Original)
+        var adjustments = appearance.AppliesTo(palette) ? page.TextAdjustments : null;
+        if (palette != ReadingPalette.Original || adjustments is { Length: > 0 })
         {
-            // Each neutral level maps smoothly from ink to paper, preserving antialiasing.
-            (int R, int G, int B) ink = palette == ReadingPalette.Graphite ? (211, 215, 220) : (46, 42, 37);
-            (int R, int G, int B) paper = palette == ReadingPalette.Graphite ? (48, 52, 58) : (222, 214, 194);
+            // Original uses an identity mapping, with local density adjustments at the glyphs.
+            (int R, int G, int B) ink = palette switch
+            {
+                ReadingPalette.Graphite => (211, 215, 220),
+                ReadingPalette.Paper => (46, 42, 37),
+                _ => (0, 0, 0)
+            };
+            (int R, int G, int B) paper = palette switch
+            {
+                ReadingPalette.Graphite => (48, 52, 58),
+                ReadingPalette.Paper => (222, 214, 194),
+                _ => (255, 255, 255)
+            };
             Span<byte> blue = stackalloc byte[256], green = stackalloc byte[256], red = stackalloc byte[256];
             for (int i = 0; i < 256; i++)
             {
@@ -36,7 +47,6 @@ internal static class PaletteRenderer
                 green[i] = (byte)(ink.G + (paper.G - ink.G) * i / 255);
                 red[i] = (byte)(ink.R + (paper.R - ink.R) * i / 255);
             }
-            var adjustments = appearance.AppliesTo(palette) ? page.TextAdjustments : null;
             Span<int> densityGain = stackalloc int[129];
             Span<int> brightnessOffset = stackalloc int[256];
             if (adjustments is { Length: > 0 })
@@ -45,8 +55,8 @@ internal static class PaletteRenderer
                     densityGain[step + 64] = (int)Math.Round(step * appearance.Density / 100.0);
 
                 // A higher brightness makes the ink lighter in both light and dark palettes.
-                double offset = (appearance.Brightness - TextAppearance.StandardBrightness)
-                    * Math.Abs(ink.G - paper.G) / 100.0;
+                double offset = palette == ReadingPalette.Original ? 0 :
+                    (appearance.Brightness - TextAppearance.StandardBrightness) * Math.Abs(ink.G - paper.G) / 100.0;
                 for (int contrast = 0; contrast < brightnessOffset.Length; contrast++)
                     brightnessOffset[contrast] = (int)Math.Round(offset * contrast / 255);
             }

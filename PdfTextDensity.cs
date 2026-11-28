@@ -20,7 +20,7 @@ internal sealed partial class PdfDocument
             {
                 HidePaintedText(page, hiddenText, token);
                 if (hiddenText.Count == 0) return [];
-                backdrop = RenderPixels(page, raster.Width, raster.Height);
+                backdrop = RenderPixels(page, raster.Width, raster.Height, raster.Background);
             }
             finally
             {

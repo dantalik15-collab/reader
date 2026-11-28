@@ -4,7 +4,7 @@ using System.Runtime.InteropServices;
 namespace Reader;
 
 internal sealed record PageRaster(byte[] Pixels, int Width, int Height, double WidthInPoints, double HeightInPoints,
-    bool IsResolutionLimited, TextPixelAdjustment[]? TextAdjustments = null);
+    bool IsResolutionLimited, byte Background, TextPixelAdjustment[]? TextAdjustments = null);
 
 internal sealed partial class PdfDocument : IDisposable
 {
@@ -61,7 +61,7 @@ internal sealed partial class PdfDocument : IDisposable
         }
     }
 
-    public PageRaster Render(int index, double pixelsPerPoint, double? fitWidth, CancellationToken token)
+    public PageRaster Render(int index, double pixelsPerPoint, double? fitWidth, CancellationToken token, byte background = 255)
     {
         lock (NativeGate)
         {
@@ -82,18 +82,18 @@ internal sealed partial class PdfDocument : IDisposable
                 int height = Math.Max(1, (int)Math.Round(h * scale));
                 bool limited = scale < requested || (long)width * height > 8_000_000;
                 height = Math.Min(height, 8_000_000 / width);
-                var pixels = RenderPixels(page, width, height);
+                var pixels = RenderPixels(page, width, height, background);
                 token.ThrowIfCancellationRequested();
-                return new PageRaster(pixels, width, height, w, h, limited);
+                return new PageRaster(pixels, width, height, w, h, limited, background);
             }
             finally { FPDF_ClosePage(page); }
         }
     }
 
-    private static unsafe byte[] RenderPixels(nint page, int width, int height)
+    private static unsafe byte[] RenderPixels(nint page, int width, int height, byte background)
     {
         var pixels = GC.AllocateUninitializedArray<byte>(checked(width * height * 4));
-        Array.Fill(pixels, (byte)255);
+        Array.Fill(pixels, background);
         fixed (byte* buffer = pixels)
         {
             var bitmap = FPDFBitmap_CreateEx(width, height, 3 /* BGRx */, (nint)buffer, width * 4);

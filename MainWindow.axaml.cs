@@ -20,7 +20,9 @@ public partial class MainWindow : Window
     private static readonly string PalettePath = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Reader", "palette.txt");
     private readonly Dictionary<ReadingPalette, (TextAppearance Loaded, TextAppearance Current)> textAppearances = [];
-    private readonly record struct RenderSize(double PixelsPerPoint, double? FitWidth);
+    private readonly record struct RenderSize(double PixelsPerPoint, double? FitWidth, byte Background);
+    private CancellationTokenSource? pendingText;
+    private bool textRequested;
     private PdfDocument? document;
     private PageRaster? cachedPage;
     private (int Page, RenderSize Size) cacheKey;
@@ -77,20 +79,26 @@ public partial class MainWindow : Window
     private static string TextSettingPath(ReadingPalette palette, string setting)
     {
         // Keep the existing filenames for Graphite so upgrades retain the user's settings.
-        string prefix = palette == ReadingPalette.Paper ? "paper-" : "";
+        string prefix = palette switch
+        {
+            ReadingPalette.Paper => "paper-",
+            ReadingPalette.Original => "original-",
+            _ => ""
+        };
         return Path.Combine(Path.GetDirectoryName(PalettePath)!, prefix + setting + ".txt");
     }
 
     private void RestoreTextAppearance()
     {
         var palette = SelectedPalette;
-        if (palette == ReadingPalette.Original) return;
+        BrightnessControls.IsVisible = palette != ReadingPalette.Original;
         if (!textAppearances.TryGetValue(palette, out var settings))
         {
             int density = LoadTextSetting(TextSettingPath(palette, "density"), 0, 100,
-                palette == ReadingPalette.Paper ? 0 : 60);
-            int brightness = LoadTextSetting(TextSettingPath(palette, "brightness"), TextAppearance.MinimumBrightness,
-                TextAppearance.MaximumBrightness, TextAppearance.StandardBrightness);
+                palette == ReadingPalette.Graphite ? 60 : 0);
+            int brightness = palette == ReadingPalette.Original ? TextAppearance.StandardBrightness :
+                LoadTextSetting(TextSettingPath(palette, "brightness"), TextAppearance.MinimumBrightness,
+                    TextAppearance.MaximumBrightness, TextAppearance.StandardBrightness);
             var loaded = new TextAppearance(density, brightness);
             textAppearances[palette] = settings = (loaded, loaded);
         }
@@ -110,7 +118,7 @@ public partial class MainWindow : Window
 
     private void TextAppearanceChanged(object? sender, RangeBaseValueChangedEventArgs e)
     {
-        if (!ready || restoringTextAppearance || SelectedPalette == ReadingPalette.Original) return;
+        if (!ready || restoringTextAppearance) return;
         var palette = SelectedPalette;
         var settings = textAppearances[palette];
         textAppearances[palette] = (settings.Loaded,
@@ -130,7 +138,7 @@ public partial class MainWindow : Window
         }
         catch (Exception error) when (error is UnauthorizedAccessException or IOException) { }
         RestoreTextAppearance();
-        TextControls.IsVisible = document != null && SelectedPalette != ReadingPalette.Original;
+        TextControls.IsVisible = document != null;
         RequestRefresh();
     }
 
@@ -160,10 +168,11 @@ public partial class MainWindow : Window
             var size = SizeForZoom(zoomIndex);
             candidate = await Task.Run(() => PdfDocument.Open(path));
             if (closed) return;
-            var firstPage = await Task.Run(() => candidate.Render(0, size.PixelsPerPoint, size.FitWidth, default));
+            var firstPage = await Task.Run(() => candidate.Render(0, size.PixelsPerPoint, size.FitWidth, default, size.Background));
             if (closed) return;
 
             pending?.Cancel();
+            ResetPageText();
             var previous = document;
             SaveBookZoom();
             zoomSettingsFile = null;
@@ -183,7 +192,7 @@ public partial class MainWindow : Window
             Title = file.Name + " — Reader";
             EmptyHint.IsVisible = false;
             Navigation.IsVisible = true;
-            TextControls.IsVisible = SelectedPalette != ReadingPalette.Original;
+            TextControls.IsVisible = true;
             UpdateNavigation();
             RequestRefresh(immediate: true);
             if (previous != null) await Task.Run(previous.Dispose);
@@ -205,7 +214,9 @@ public partial class MainWindow : Window
     private RenderSize SizeForZoom(int index)
     {
         double zoom = ZoomPercentages[Math.Max(0, index)] / 100.0;
-        return zoom == 0 ? new(0, Math.Round(FitWidth * RenderScaling)) : new(zoom * 96 / 72 * RenderScaling, null);
+        byte background = SelectedPalette == ReadingPalette.Original ? (byte)0xDE : (byte)255;
+        return zoom == 0 ? new(0, Math.Round(FitWidth * RenderScaling), background) :
+            new(zoom * 96 / 72 * RenderScaling, null, background);
     }
 
     private void UpdateImageSize(PageRaster page, bool finalSize)
@@ -249,7 +260,7 @@ public partial class MainWindow : Window
             var page = cachedPage;
             if (page == null || cacheKey != (index, size))
             {
-                page = await Task.Run(() => active.Render(index, size.PixelsPerPoint, size.FitWidth, token), token);
+                page = await Task.Run(() => active.Render(index, size.PixelsPerPoint, size.FitWidth, token, size.Background), token);
                 token.ThrowIfCancellationRequested();
                 cachedPage = page;
                 cacheKey = (index, size);
@@ -268,6 +279,7 @@ public partial class MainWindow : Window
             result = null;
             previous?.Dispose();
             Status.Text = "";
+            if (!textRequested) _ = LoadPageTextAsync(active, index);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Exception e)
@@ -279,6 +291,35 @@ public partial class MainWindow : Window
             result?.Dispose();
             if (pending == job) pending = null;
             job.Dispose();
+        }
+    }
+
+    private void ResetPageText()
+    {
+        pendingText?.Cancel();
+        pendingText = null;
+        textRequested = false;
+        PageSelection.SetText(null);
+    }
+
+    private async Task LoadPageTextAsync(PdfDocument active, int index)
+    {
+        textRequested = true;
+        using var job = new CancellationTokenSource();
+        pendingText = job;
+        try
+        {
+            var text = await Task.Run(() => active.ReadPageText(index, job.Token), job.Token);
+            if (!job.IsCancellationRequested) PageSelection.SetText(text);
+        }
+        catch (OperationCanceledException) when (job.IsCancellationRequested) { }
+        catch (Exception error)
+        {
+            System.Diagnostics.Debug.WriteLine(error);
+        }
+        finally
+        {
+            if (pendingText == job) pendingText = null;
         }
     }
 
@@ -294,6 +335,7 @@ public partial class MainWindow : Window
     {
         if (document == null || index < 0 || index >= document.PageCount || index == pageIndex) return;
         pageIndex = index;
+        ResetPageText();
         PageScroll.Offset = default;
         UpdateNavigation();
         RequestRefresh();
@@ -350,10 +392,16 @@ public partial class MainWindow : Window
 
     private async void Shortcuts(object? sender, KeyEventArgs e)
     {
-        if (e.Key == Key.O && (e.KeyModifiers.HasFlag(KeyModifiers.Control) || e.KeyModifiers.HasFlag(KeyModifiers.Meta)))
+        if (!e.KeyModifiers.HasFlag(KeyModifiers.Control) && !e.KeyModifiers.HasFlag(KeyModifiers.Meta)) return;
+        if (e.Key == Key.O)
         {
             e.Handled = true;
             await PickFileAsync();
+        }
+        else if (e.Key == Key.C && FocusManager?.GetFocusedElement() is not TextBox && PageSelection.HasSelection)
+        {
+            e.Handled = true;
+            await PageSelection.CopyAsync();
         }
     }
 
@@ -379,6 +427,7 @@ public partial class MainWindow : Window
         }
         closed = true;
         pending?.Cancel();
+        ResetPageText();
         document?.Dispose();
         displayed?.Dispose();
         base.OnClosed(e);
