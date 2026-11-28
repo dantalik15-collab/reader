@@ -3,9 +3,10 @@ using System.Runtime.InteropServices;
 
 namespace Reader;
 
-internal sealed record PageRaster(byte[] Pixels, int Width, int Height, double WidthInPoints, double HeightInPoints);
+internal sealed record PageRaster(byte[] Pixels, int Width, int Height, double WidthInPoints, double HeightInPoints,
+    bool IsResolutionLimited, sbyte[]? TextAdjustments = null);
 
-internal sealed class PdfDocument : IDisposable
+internal sealed partial class PdfDocument : IDisposable
 {
     private const string Library = "pdfium";
     // PDFium requires all calls, including closing documents, to be serialized.
@@ -60,7 +61,7 @@ internal sealed class PdfDocument : IDisposable
         }
     }
 
-    public unsafe PageRaster Render(int index, double pixelsPerPoint, double? fitWidth, CancellationToken token)
+    public PageRaster Render(int index, double pixelsPerPoint, double? fitWidth, CancellationToken token)
     {
         lock (NativeGate)
         {
@@ -74,26 +75,34 @@ internal sealed class PdfDocument : IDisposable
                 double w = FPDF_GetPageWidthF(page), h = FPDF_GetPageHeightF(page);
                 if (!double.IsFinite(w) || !double.IsFinite(h) || Math.Min(w, h) <= 0)
                     throw new InvalidDataException("У страницы некорректные размеры.");
-                double scale = fitWidth is double target ? target / w : pixelsPerPoint;
-                // Bound both area and side length, including unusually tall engineering drawings.
-                scale = Math.Min(scale, Math.Min(Math.Sqrt(8_000_000 / (w * h)), 8192 / Math.Max(w, h)));
-                int width = Math.Max(1, (int)Math.Floor(w * scale));
-                int height = Math.Max(1, (int)Math.Floor(h * scale));
-                var pixels = GC.AllocateUninitializedArray<byte>(checked(width * height * 4));
-                Array.Fill(pixels, (byte)255);
-                fixed (byte* buffer = pixels)
-                {
-                    var bitmap = FPDFBitmap_CreateEx(width, height, 3 /* BGRx */, (nint)buffer, width * 4);
-                    if (bitmap == 0)
-                        throw new InvalidDataException("Не удалось подготовить изображение страницы.");
-                    try { FPDF_RenderPageBitmap(bitmap, page, 0, 0, width, height, 0, 1 /* annotations */); }
-                    finally { FPDFBitmap_Destroy(bitmap); }
-                }
+                double requested = fitWidth is double target ? target / w : pixelsPerPoint;
+                // Preserve zoom in the layout if an unusually large raster hits the memory limit.
+                double scale = Math.Min(requested, Math.Min(Math.Sqrt(8_000_000 / (w * h)), 8192 / Math.Max(w, h)));
+                int width = Math.Max(1, (int)Math.Round(w * scale));
+                int height = Math.Max(1, (int)Math.Round(h * scale));
+                bool limited = scale < requested || (long)width * height > 8_000_000;
+                height = Math.Min(height, 8_000_000 / width);
+                var pixels = RenderPixels(page, width, height);
                 token.ThrowIfCancellationRequested();
-                return new PageRaster(pixels, width, height, w, h);
+                return new PageRaster(pixels, width, height, w, h, limited);
             }
             finally { FPDF_ClosePage(page); }
         }
+    }
+
+    private static unsafe byte[] RenderPixels(nint page, int width, int height)
+    {
+        var pixels = GC.AllocateUninitializedArray<byte>(checked(width * height * 4));
+        Array.Fill(pixels, (byte)255);
+        fixed (byte* buffer = pixels)
+        {
+            var bitmap = FPDFBitmap_CreateEx(width, height, 3 /* BGRx */, (nint)buffer, width * 4);
+            if (bitmap == 0)
+                throw new InvalidDataException("Не удалось подготовить изображение страницы.");
+            try { FPDF_RenderPageBitmap(bitmap, page, 0, 0, width, height, 0, 1 /* annotations */); }
+            finally { FPDFBitmap_Destroy(bitmap); }
+        }
+        return pixels;
     }
 
     public void Dispose()

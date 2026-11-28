@@ -2,7 +2,9 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Interactivity;
+using Avalonia.Media;
 using Avalonia.Media.Imaging;
+using Avalonia.Controls.Primitives;
 using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 
@@ -17,6 +19,7 @@ public partial class MainWindow : Window
     };
     private static readonly string PalettePath = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Reader", "palette.txt");
+    private static readonly string DensityPath = Path.Combine(Path.GetDirectoryName(PalettePath)!, "density.txt");
     private readonly record struct RenderSize(double PixelsPerPoint, double? FitWidth);
     private PdfDocument? document;
     private PageRaster? cachedPage;
@@ -24,7 +27,7 @@ public partial class MainWindow : Window
     private CancellationTokenSource? pending;
     private Bitmap? displayed;
     private int pageIndex;
-    private bool ready, opening, closed;
+    private bool ready, opening, closed, densityChanged;
     private double FitWidth => Math.Max(100, Math.Floor(PageScroll.Bounds.Width - 66));
     private ReadingPalette SelectedPalette => (ReadingPalette)Math.Max(0, PaletteBox.SelectedIndex);
 
@@ -32,16 +35,15 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         PaletteBox.SelectedIndex = (int)LoadPalette();
+        DensitySlider.Value = LoadDensity();
+        DensityValue.Text = $"{DensitySlider.Value:0}%";
         ZoomBox.SelectedIndex = 0;
         ready = true;
         PageScroll.SizeChanged += (_, e) =>
         {
             if (e.WidthChanged && ZoomBox.SelectedIndex == 0) RequestRefresh();
         };
-        PositionChanged += (_, _) =>
-        {
-            if (document != null && cacheKey.Size != CurrentSize()) RequestRefresh();
-        };
+        ScalingChanged += (_, _) => RequestRefresh();
         AddHandler(PointerWheelChangedEvent, ZoomWheel, RoutingStrategies.Tunnel);
         AddHandler(KeyDownEvent, Shortcuts, RoutingStrategies.Tunnel);
     }
@@ -53,8 +55,28 @@ public partial class MainWindow : Window
             if (File.Exists(PalettePath) && Enum.TryParse<ReadingPalette>(File.ReadAllText(PalettePath), out var value)
                 && Enum.IsDefined(value)) return value;
         }
-        catch (Exception e) when (e is UnauthorizedAccessException or IOException) { }
+        catch (Exception error) when (error is UnauthorizedAccessException or IOException) { }
         return ReadingPalette.Graphite;
+    }
+
+    private static int LoadDensity()
+    {
+        try
+        {
+            if (File.Exists(DensityPath) && int.TryParse(File.ReadAllText(DensityPath), out int value))
+                return Math.Clamp(value, 0, 100);
+        }
+        catch (Exception error) when (error is UnauthorizedAccessException or IOException) { }
+        return 60;
+    }
+
+    private void DensityChanged(object? sender, RangeBaseValueChangedEventArgs e)
+    {
+        if (!ready) return;
+        densityChanged = true;
+        DensityValue.Text = $"{e.NewValue:0}%";
+        bool canRecolor = cachedPage?.TextAdjustments != null && cacheKey == (pageIndex, CurrentSize());
+        RequestRefresh(immediate: canRecolor);
     }
 
     private void PaletteChanged(object? sender, SelectionChangedEventArgs e)
@@ -66,6 +88,7 @@ public partial class MainWindow : Window
             File.WriteAllText(PalettePath, SelectedPalette.ToString());
         }
         catch (Exception error) when (error is UnauthorizedAccessException or IOException) { }
+        DensityControls.IsVisible = document != null && SelectedPalette == ReadingPalette.Graphite;
         RequestRefresh();
     }
 
@@ -109,6 +132,7 @@ public partial class MainWindow : Window
             Title = file.Name + " — Reader";
             EmptyHint.IsVisible = false;
             Navigation.IsVisible = true;
+            DensityControls.IsVisible = SelectedPalette == ReadingPalette.Graphite;
             UpdateNavigation();
             RequestRefresh(immediate: true);
             if (previous != null) await Task.Run(previous.Dispose);
@@ -131,12 +155,21 @@ public partial class MainWindow : Window
         return zoom == 0 ? new(0, Math.Round(FitWidth * RenderScaling)) : new(zoom * 96 / 72 * RenderScaling, null);
     }
 
-    private void UpdateImageSize(PageRaster page)
+    private void UpdateImageSize(PageRaster page, bool finalSize)
     {
+        if (finalSize && !page.IsResolutionLimited)
+        {
+            // One bitmap pixel per device pixel, including at fractional Windows DPI scales.
+            PageImage.Width = page.Width / RenderScaling;
+            PageImage.Height = page.Height / RenderScaling;
+            RenderOptions.SetBitmapInterpolationMode(PageImage, BitmapInterpolationMode.None);
+            return;
+        }
         double zoom = ZoomLevels[Math.Max(0, ZoomBox.SelectedIndex)];
         double width = zoom == 0 ? FitWidth : page.WidthInPoints * zoom * 96 / 72;
-        PageImage.Width = width;
-        PageImage.Height = width * page.HeightInPoints / page.WidthInPoints;
+        PageImage.Width = Math.Round(width * RenderScaling) / RenderScaling;
+        PageImage.Height = Math.Round(width * page.HeightInPoints / page.WidthInPoints * RenderScaling) / RenderScaling;
+        RenderOptions.SetBitmapInterpolationMode(PageImage, BitmapInterpolationMode.MediumQuality);
     }
 
     private void RequestRefresh(bool immediate = false)
@@ -145,11 +178,12 @@ public partial class MainWindow : Window
         pending?.Cancel();
         var job = new CancellationTokenSource();
         pending = job;
-        if (cachedPage != null && cacheKey.Page == pageIndex) UpdateImageSize(cachedPage);
-        _ = RefreshAsync(document, pageIndex, CurrentSize(), SelectedPalette, job, immediate);
+        var size = CurrentSize();
+        if (cachedPage != null && cacheKey.Page == pageIndex) UpdateImageSize(cachedPage, cacheKey.Size == size);
+        _ = RefreshAsync(document, pageIndex, size, SelectedPalette, (int)DensitySlider.Value, job, immediate);
     }
 
-    private async Task RefreshAsync(PdfDocument active, int index, RenderSize size, ReadingPalette palette,
+    private async Task RefreshAsync(PdfDocument active, int index, RenderSize size, ReadingPalette palette, int density,
         CancellationTokenSource job, bool immediate)
     {
         var token = job.Token;
@@ -166,9 +200,15 @@ public partial class MainWindow : Window
                 cachedPage = page;
                 cacheKey = (index, size);
             }
-            result = await Task.Run(() => PaletteRenderer.CreateBitmap(page, palette, token), token);
+            if (palette == ReadingPalette.Graphite && density > 0 && page.TextAdjustments == null)
+            {
+                var adjustments = await Task.Run(() => active.GetTextAdjustments(index, page, token), token);
+                token.ThrowIfCancellationRequested();
+                cachedPage = page = page with { TextAdjustments = adjustments };
+            }
+            result = await Task.Run(() => PaletteRenderer.CreateBitmap(page, palette, density, token), token);
             token.ThrowIfCancellationRequested();
-            UpdateImageSize(page);
+            UpdateImageSize(page, finalSize: true);
             var previous = displayed;
             PageImage.Source = displayed = result;
             result = null;
@@ -248,6 +288,15 @@ public partial class MainWindow : Window
 
     protected override void OnClosed(EventArgs e)
     {
+        if (densityChanged)
+        {
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(DensityPath)!);
+                File.WriteAllText(DensityPath, ((int)DensitySlider.Value).ToString());
+            }
+            catch (Exception error) when (error is UnauthorizedAccessException or IOException) { }
+        }
         closed = true;
         pending?.Cancel();
         document?.Dispose();

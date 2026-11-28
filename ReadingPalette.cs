@@ -8,7 +8,10 @@ internal enum ReadingPalette { Graphite, Paper, Original }
 
 internal static class PaletteRenderer
 {
-    public static unsafe Bitmap CreateBitmap(PageRaster page, ReadingPalette palette, CancellationToken token)
+    internal static int Luminance(byte[] pixels, int offset) =>
+        (29 * pixels[offset] + 150 * pixels[offset + 1] + 77 * pixels[offset + 2]) >> 8;
+
+    public static unsafe Bitmap CreateBitmap(PageRaster page, ReadingPalette palette, int density, CancellationToken token)
     {
         byte[] pixels = page.Pixels;
         if (palette != ReadingPalette.Original)
@@ -23,6 +26,12 @@ internal static class PaletteRenderer
                 green[i] = (byte)(ink.G + (paper.G - ink.G) * i / 255);
                 red[i] = (byte)(ink.R + (paper.R - ink.R) * i / 255);
             }
+            var adjustments = palette == ReadingPalette.Graphite && density > 0 ? page.TextAdjustments : null;
+            Span<int> gain = stackalloc int[129];
+            if (adjustments is { Length: > 0 })
+                for (int step = -64; step <= 64; step++)
+                    gain[step + 64] = (int)Math.Round(step * density / 100.0);
+
             pixels = GC.AllocateUninitializedArray<byte>(page.Pixels.Length);
             for (int y = 0; y < page.Height; y++)
             {
@@ -31,10 +40,13 @@ internal static class PaletteRenderer
                 for (int p = start; p < start + page.Width * 4; p += 4)
                 {
                     int b = page.Pixels[p], g = page.Pixels[p + 1], r = page.Pixels[p + 2];
-                    int luma = (29 * b + 150 * g + 77 * r) >> 8;
-                    pixels[p] = (byte)Math.Clamp(blue[luma] + b - luma, 0, 255);
-                    pixels[p + 1] = (byte)Math.Clamp(green[luma] + g - luma, 0, 255);
-                    pixels[p + 2] = (byte)Math.Clamp(red[luma] + r - luma, 0, 255);
+                    int luma = Luminance(page.Pixels, p);
+                    int tone = luma;
+                    if (adjustments is { Length: > 0 })
+                        tone += gain[adjustments[p / 4] + 64];
+                    pixels[p] = (byte)Math.Clamp(blue[tone] + b - luma, 0, 255);
+                    pixels[p + 1] = (byte)Math.Clamp(green[tone] + g - luma, 0, 255);
+                    pixels[p + 2] = (byte)Math.Clamp(red[tone] + r - luma, 0, 255);
                     pixels[p + 3] = 255;
                 }
             }
