@@ -1,0 +1,257 @@
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Input;
+using Avalonia.Interactivity;
+using Avalonia.Media.Imaging;
+using Avalonia.Platform.Storage;
+using Avalonia.Threading;
+
+namespace Reader;
+
+public partial class MainWindow : Window
+{
+    private static readonly double[] ZoomLevels = [0, .5, .75, 1, 1.25, 1.5, 2, 3];
+    private static readonly FilePickerFileType PdfType = new("Документы PDF")
+    {
+        Patterns = ["*.pdf"], MimeTypes = ["application/pdf"], AppleUniformTypeIdentifiers = ["com.adobe.pdf"]
+    };
+    private static readonly string PalettePath = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Reader", "palette.txt");
+    private readonly record struct RenderSize(double PixelsPerPoint, double? FitWidth);
+    private PdfDocument? document;
+    private PageRaster? cachedPage;
+    private (int Page, RenderSize Size) cacheKey;
+    private CancellationTokenSource? pending;
+    private Bitmap? displayed;
+    private int pageIndex;
+    private bool ready, opening, closed;
+    private double FitWidth => Math.Max(100, Math.Floor(PageScroll.Bounds.Width - 66));
+    private ReadingPalette SelectedPalette => (ReadingPalette)Math.Max(0, PaletteBox.SelectedIndex);
+
+    public MainWindow()
+    {
+        InitializeComponent();
+        PaletteBox.SelectedIndex = (int)LoadPalette();
+        ZoomBox.SelectedIndex = 0;
+        ready = true;
+        PageScroll.SizeChanged += (_, e) =>
+        {
+            if (e.WidthChanged && ZoomBox.SelectedIndex == 0) RequestRefresh();
+        };
+        PositionChanged += (_, _) =>
+        {
+            if (document != null && cacheKey.Size != CurrentSize()) RequestRefresh();
+        };
+        AddHandler(PointerWheelChangedEvent, ZoomWheel, RoutingStrategies.Tunnel);
+        AddHandler(KeyDownEvent, Shortcuts, RoutingStrategies.Tunnel);
+    }
+
+    private static ReadingPalette LoadPalette()
+    {
+        try
+        {
+            if (File.Exists(PalettePath) && Enum.TryParse<ReadingPalette>(File.ReadAllText(PalettePath), out var value)
+                && Enum.IsDefined(value)) return value;
+        }
+        catch (Exception e) when (e is UnauthorizedAccessException or IOException) { }
+        return ReadingPalette.Graphite;
+    }
+
+    private void PaletteChanged(object? sender, SelectionChangedEventArgs e)
+    {
+        if (!ready) return;
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(PalettePath)!);
+            File.WriteAllText(PalettePath, SelectedPalette.ToString());
+        }
+        catch (Exception error) when (error is UnauthorizedAccessException or IOException) { }
+        RequestRefresh();
+    }
+
+    private async void OpenClicked(object? sender, RoutedEventArgs e) => await PickFileAsync();
+
+    private async Task PickFileAsync()
+    {
+        if (opening || closed) return;
+        opening = true;
+        OpenButton.IsEnabled = false;
+        PdfDocument? candidate = null;
+        try
+        {
+            var selection = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+            {
+                Title = "Открыть PDF", AllowMultiple = false, FileTypeFilter = [PdfType]
+            });
+            if (selection.Count == 0 || closed) return;
+            using var file = selection[0];
+            var path = file.TryGetLocalPath() ?? throw new IOException("Выберите PDF на диске компьютера.");
+            Status.Text = "Открываем книгу…";
+            var size = CurrentSize();
+            candidate = await Task.Run(() => PdfDocument.Open(path));
+            if (closed) return;
+            var firstPage = await Task.Run(() => candidate.Render(0, size.PixelsPerPoint, size.FitWidth, default));
+            if (closed) return;
+
+            pending?.Cancel();
+            var previous = document;
+            document = candidate;
+            candidate = null;
+            var oldBitmap = displayed;
+            PageImage.Source = null;
+            displayed = null;
+            oldBitmap?.Dispose();
+            pageIndex = 0;
+            cachedPage = firstPage;
+            cacheKey = (0, size);
+            PageScroll.Offset = default;
+            FileLabel.Text = file.Name;
+            Title = file.Name + " — Reader";
+            EmptyHint.IsVisible = false;
+            Navigation.IsVisible = true;
+            UpdateNavigation();
+            RequestRefresh(immediate: true);
+            if (previous != null) await Task.Run(previous.Dispose);
+        }
+        catch (Exception e)
+        {
+            if (!closed) Status.Text = "Ошибка открытия. " + e.Message;
+        }
+        finally
+        {
+            if (candidate != null) await Task.Run(candidate.Dispose);
+            opening = false;
+            if (!closed) OpenButton.IsEnabled = true;
+        }
+    }
+
+    private RenderSize CurrentSize()
+    {
+        var zoom = ZoomLevels[Math.Max(0, ZoomBox.SelectedIndex)];
+        return zoom == 0 ? new(0, Math.Round(FitWidth * RenderScaling)) : new(zoom * 96 / 72 * RenderScaling, null);
+    }
+
+    private void UpdateImageSize(PageRaster page)
+    {
+        double zoom = ZoomLevels[Math.Max(0, ZoomBox.SelectedIndex)];
+        double width = zoom == 0 ? FitWidth : page.WidthInPoints * zoom * 96 / 72;
+        PageImage.Width = width;
+        PageImage.Height = width * page.HeightInPoints / page.WidthInPoints;
+    }
+
+    private void RequestRefresh(bool immediate = false)
+    {
+        if (!ready || document == null || closed) return;
+        pending?.Cancel();
+        var job = new CancellationTokenSource();
+        pending = job;
+        if (cachedPage != null && cacheKey.Page == pageIndex) UpdateImageSize(cachedPage);
+        _ = RefreshAsync(document, pageIndex, CurrentSize(), SelectedPalette, job, immediate);
+    }
+
+    private async Task RefreshAsync(PdfDocument active, int index, RenderSize size, ReadingPalette palette,
+        CancellationTokenSource job, bool immediate)
+    {
+        var token = job.Token;
+        Bitmap? result = null;
+        try
+        {
+            if (!immediate) await Task.Delay(75, token);
+            Status.Text = "Отрисовка…";
+            var page = cachedPage;
+            if (page == null || cacheKey != (index, size))
+            {
+                page = await Task.Run(() => active.Render(index, size.PixelsPerPoint, size.FitWidth, token), token);
+                token.ThrowIfCancellationRequested();
+                cachedPage = page;
+                cacheKey = (index, size);
+            }
+            result = await Task.Run(() => PaletteRenderer.CreateBitmap(page, palette, token), token);
+            token.ThrowIfCancellationRequested();
+            UpdateImageSize(page);
+            var previous = displayed;
+            PageImage.Source = displayed = result;
+            result = null;
+            previous?.Dispose();
+            Status.Text = "";
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception e)
+        {
+            if (!token.IsCancellationRequested) Status.Text = "Ошибка отрисовки. " + e.Message;
+        }
+        finally
+        {
+            result?.Dispose();
+            if (pending == job) pending = null;
+            job.Dispose();
+        }
+    }
+
+    private void UpdateNavigation()
+    {
+        PageNumber.Text = (pageIndex + 1).ToString();
+        PageTotal.Text = "из " + document!.PageCount;
+        PreviousButton.IsEnabled = pageIndex > 0;
+        NextButton.IsEnabled = pageIndex + 1 < document.PageCount;
+    }
+
+    private void Navigate(int index)
+    {
+        if (document == null || index < 0 || index >= document.PageCount || index == pageIndex) return;
+        pageIndex = index;
+        PageScroll.Offset = default;
+        UpdateNavigation();
+        RequestRefresh();
+    }
+
+    private void PreviousClicked(object? sender, RoutedEventArgs e) => Navigate(pageIndex - 1);
+    private void NextClicked(object? sender, RoutedEventArgs e) => Navigate(pageIndex + 1);
+    private void PageNumberKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (e.Key != Key.Enter || document == null) return;
+        if (int.TryParse(PageNumber.Text, out int page)) Navigate(Math.Clamp(page, 1, document.PageCount) - 1);
+        UpdateNavigation();
+        e.Handled = true;
+    }
+
+    private void ZoomChanged(object? sender, SelectionChangedEventArgs e) => RequestRefresh();
+
+    private void ZoomWheel(object? sender, PointerWheelEventArgs e)
+    {
+        if (!e.KeyModifiers.HasFlag(KeyModifiers.Control) || cachedPage == null || e.Delta.Y == 0) return;
+        e.Handled = true;
+        double current = PageImage.Width / (cachedPage.WidthInPoints * 96 / 72);
+        int index = e.Delta.Y > 0 ? Array.FindIndex(ZoomLevels, z => z > current + .001) :
+            Array.FindLastIndex(ZoomLevels, z => z > 0 && z < current - .001);
+        if (index < 1) return;
+        var point = e.GetPosition(PageImage);
+        var cursor = e.GetPosition(PageScroll);
+        double x = point.X / PageImage.Width, y = point.Y / PageImage.Height;
+        ZoomBox.SelectedIndex = index;
+        if (x < 0 || y < 0 || x > 1 || y > 1) return;
+        Dispatcher.UIThread.Post(() =>
+        {
+            var target = PageImage.TranslatePoint(new Point(x * PageImage.Width, y * PageImage.Height), PageScroll);
+            if (target is Point p) PageScroll.Offset += p - cursor;
+        }, DispatcherPriority.Loaded);
+    }
+
+    private async void Shortcuts(object? sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.O && (e.KeyModifiers.HasFlag(KeyModifiers.Control) || e.KeyModifiers.HasFlag(KeyModifiers.Meta)))
+        {
+            e.Handled = true;
+            await PickFileAsync();
+        }
+    }
+
+    protected override void OnClosed(EventArgs e)
+    {
+        closed = true;
+        pending?.Cancel();
+        document?.Dispose();
+        displayed?.Dispose();
+        base.OnClosed(e);
+    }
+}

@@ -1,0 +1,51 @@
+<Window xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Class="Reader.MainWindow" Title="Reader" Width="1100" Height="780"
+        MinWidth="760" MinHeight="420" Background="#111316" Foreground="#D3D7DC">
+  <Window.Styles>
+    <Style Selector="Button"><Setter Property="CornerRadius" Value="5"/></Style>
+    <Style Selector="ComboBox"><Setter Property="CornerRadius" Value="5"/></Style>
+  </Window.Styles>
+  <Grid RowDefinitions="Auto,*,Auto">
+    <Border Background="#202429" Padding="14,10" BorderBrush="#353B43" BorderThickness="0,0,0,1">
+      <Grid ColumnDefinitions="Auto,*,Auto,Auto" ColumnSpacing="14">
+        <Button x:Name="OpenButton" Click="OpenClicked" Background="#B4D5E7" Foreground="#15232B"
+                FontWeight="SemiBold" Padding="14,7" ToolTip.Tip="Выбрать файл PDF (Ctrl+O)">
+          <StackPanel Orientation="Horizontal" Spacing="8">
+            <PathIcon Width="17" Height="17" Data="M2,4 L8,4 L10,6 L18,6 L18,9 L5,9 L3,16 L2,16 Z M6,10 L21,10 L18,18 L4,18 Z"/>
+            <TextBlock Text="Открыть PDF…"/>
+          </StackPanel>
+        </Button>
+        <TextBlock x:Name="FileLabel" Grid.Column="1" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+        <ComboBox x:Name="PaletteBox" Grid.Column="2" MinWidth="124" ToolTip.Tip="Цвета страницы"
+                  AutomationProperties.Name="Палитра" SelectionChanged="PaletteChanged">
+          <ComboBoxItem Content="Графит"/><ComboBoxItem Content="Бумага"/><ComboBoxItem Content="Оригинал"/>
+        </ComboBox>
+        <ComboBox x:Name="ZoomBox" Grid.Column="3" MinWidth="136" AutomationProperties.Name="Масштаб"
+                  ToolTip.Tip="Масштаб (Ctrl + колесо)" SelectionChanged="ZoomChanged">
+          <ComboBoxItem Content="По ширине"/><ComboBoxItem Content="50%"/><ComboBoxItem Content="75%"/>
+          <ComboBoxItem Content="100%"/><ComboBoxItem Content="125%"/><ComboBoxItem Content="150%"/>
+          <ComboBoxItem Content="200%"/><ComboBoxItem Content="300%"/>
+        </ComboBox>
+      </Grid>
+    </Border>
+    <ScrollViewer x:Name="PageScroll" Grid.Row="1" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto">
+      <Border Padding="24,18" HorizontalAlignment="Center" VerticalAlignment="Top">
+        <Image x:Name="PageImage" Stretch="Fill"/>
+      </Border>
+    </ScrollViewer>
+    <TextBlock x:Name="EmptyHint" Grid.Row="1" HorizontalAlignment="Center" VerticalAlignment="Center"
+               Text="Откройте PDF для чтения" Foreground="#AAB3BC" FontSize="20" IsHitTestVisible="False"/>
+    <Border Grid.Row="2" Padding="14,6" Background="#202429" BorderBrush="#353B43" BorderThickness="0,1,0,0">
+      <Grid ColumnDefinitions="*,Auto">
+        <TextBlock x:Name="Status" VerticalAlignment="Center" Foreground="#B4C0C9" TextTrimming="CharacterEllipsis"/>
+        <StackPanel x:Name="Navigation" Grid.Column="1" Orientation="Horizontal" Spacing="8" IsVisible="False">
+          <Button x:Name="PreviousButton" Content="‹" FontSize="18" Padding="12,1" Click="PreviousClicked" AutomationProperties.Name="Предыдущая страница"/>
+          <TextBox x:Name="PageNumber" Width="58" HorizontalContentAlignment="Center" AutomationProperties.Name="Номер страницы"
+                   ToolTip.Tip="Введите номер и нажмите Enter" KeyDown="PageNumberKeyDown"/>
+          <TextBlock x:Name="PageTotal" VerticalAlignment="Center" Margin="0,0,4,0"/>
+          <Button x:Name="NextButton" Content="›" FontSize="18" Padding="12,1" Click="NextClicked" AutomationProperties.Name="Следующая страница"/>
+        </StackPanel>
+      </Grid>
+    </Border>
+  </Grid>
+</Window>
