@@ -34,13 +34,27 @@
     <Border Grid.Row="2" Padding="14,6" Background="#202429" BorderBrush="#353B43" BorderThickness="0,1,0,0">
       <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="16">
         <TextBlock x:Name="Status" VerticalAlignment="Center" Foreground="#B4C0C9" TextTrimming="CharacterEllipsis"/>
-        <StackPanel x:Name="DensityControls" Grid.Column="1" Orientation="Horizontal" Spacing="8" IsVisible="False">
-          <TextBlock Text="Плотность текста" VerticalAlignment="Center"/>
-          <Slider x:Name="DensitySlider" Width="108" Minimum="0" Maximum="100" SmallChange="5" LargeChange="10"
-                  IsSnapToTickEnabled="True" TickFrequency="5" VerticalAlignment="Center"
-                  AutomationProperties.Name="Плотность текста" ValueChanged="DensityChanged"
-                  ToolTip.Tip="Усиливает штрихи букв в «Графите». Значение 0% возвращает исходную плотность."/>
-          <TextBlock x:Name="DensityValue" Width="38" VerticalAlignment="Center"/>
+        <StackPanel x:Name="TextControls" Grid.Column="1" Orientation="Horizontal" Spacing="16" IsVisible="False">
+          <StackPanel Width="158">
+            <Grid ColumnDefinitions="*,Auto">
+              <TextBlock Text="Плотность текста"/>
+              <TextBlock x:Name="DensityValue" Grid.Column="1"/>
+            </Grid>
+            <Slider x:Name="DensitySlider" Minimum="0" Maximum="100" SmallChange="5" LargeChange="10"
+                    IsSnapToTickEnabled="True" TickFrequency="5"
+                    AutomationProperties.Name="Плотность текста" ValueChanged="DensityChanged"
+                    ToolTip.Tip="Усиливает тонкие штрихи букв. При 0% используется исходная плотность."/>
+          </StackPanel>
+          <StackPanel Width="158">
+            <Grid ColumnDefinitions="*,Auto">
+              <TextBlock Text="Яркость текста"/>
+              <TextBlock x:Name="BrightnessValue" Grid.Column="1"/>
+            </Grid>
+            <Slider x:Name="BrightnessSlider" SmallChange="5" LargeChange="10"
+                    IsSnapToTickEnabled="True" TickFrequency="5"
+                    AutomationProperties.Name="Яркость текста" ValueChanged="BrightnessChanged"
+                    ToolTip.Tip="Сделайте буквы светлее или темнее. 100% — стандартная яркость «Графита»."/>
+          </StackPanel>
         </StackPanel>
         <StackPanel x:Name="Navigation" Grid.Column="2" Orientation="Horizontal" Spacing="8" IsVisible="False">
           <Button x:Name="PreviousButton" Content="‹" FontSize="18" Padding="12,1" Click="PreviousClicked" AutomationProperties.Name="Предыдущая страница"/>

@@ -6,12 +6,21 @@ namespace Reader;
 
 internal enum ReadingPalette { Graphite, Paper, Original }
 
+internal readonly record struct TextAppearance(int Density, int Brightness)
+{
+    public const int MinimumBrightness = 80;
+    public const int StandardBrightness = 100;
+    public const int MaximumBrightness = 120;
+
+    public bool NeedsTextAdjustments => Density > 0 || Brightness != StandardBrightness;
+}
+
 internal static class PaletteRenderer
 {
     internal static int Luminance(byte[] pixels, int offset) =>
         (29 * pixels[offset] + 150 * pixels[offset + 1] + 77 * pixels[offset + 2]) >> 8;
 
-    public static unsafe Bitmap CreateBitmap(PageRaster page, ReadingPalette palette, int density, CancellationToken token)
+    public static unsafe Bitmap CreateBitmap(PageRaster page, ReadingPalette palette, TextAppearance appearance, CancellationToken token)
     {
         byte[] pixels = page.Pixels;
         if (palette != ReadingPalette.Original)
@@ -26,11 +35,20 @@ internal static class PaletteRenderer
                 green[i] = (byte)(ink.G + (paper.G - ink.G) * i / 255);
                 red[i] = (byte)(ink.R + (paper.R - ink.R) * i / 255);
             }
-            var adjustments = palette == ReadingPalette.Graphite && density > 0 ? page.TextAdjustments : null;
-            Span<int> gain = stackalloc int[129];
+            var adjustments = palette == ReadingPalette.Graphite && appearance.NeedsTextAdjustments
+                ? page.TextAdjustments
+                : null;
+            Span<int> densityGain = stackalloc int[129];
+            Span<int> brightnessOffset = stackalloc int[256];
             if (adjustments is { Length: > 0 })
+            {
                 for (int step = -64; step <= 64; step++)
-                    gain[step + 64] = (int)Math.Round(step * density / 100.0);
+                    densityGain[step + 64] = (int)Math.Round(step * appearance.Density / 100.0);
+
+                double offset = (appearance.Brightness - TextAppearance.StandardBrightness) * (ink.G - paper.G) / 100.0;
+                for (int contrast = 0; contrast < brightnessOffset.Length; contrast++)
+                    brightnessOffset[contrast] = (int)Math.Round(offset * contrast / 255);
+            }
 
             pixels = GC.AllocateUninitializedArray<byte>(page.Pixels.Length);
             for (int y = 0; y < page.Height; y++)
@@ -42,11 +60,19 @@ internal static class PaletteRenderer
                     int b = page.Pixels[p], g = page.Pixels[p + 1], r = page.Pixels[p + 2];
                     int luma = Luminance(page.Pixels, p);
                     int tone = luma;
+                    int brightness = 0;
                     if (adjustments is { Length: > 0 })
-                        tone += gain[adjustments[p / 4] + 64];
-                    pixels[p] = (byte)Math.Clamp(blue[tone] + b - luma, 0, 255);
-                    pixels[p + 1] = (byte)Math.Clamp(green[tone] + g - luma, 0, 255);
-                    pixels[p + 2] = (byte)Math.Clamp(red[tone] + r - luma, 0, 255);
+                    {
+                        var text = adjustments[p / 4];
+                        int gain = densityGain[text.DensityGain + 64];
+                        tone += gain;
+                        // Apply the brightness shift in proportion to the adjusted stroke.
+                        int contrast = Math.Min(255, text.Contrast + Math.Abs(gain));
+                        brightness = brightnessOffset[contrast];
+                    }
+                    pixels[p] = (byte)Math.Clamp(blue[tone] + b - luma + brightness, 0, 255);
+                    pixels[p + 1] = (byte)Math.Clamp(green[tone] + g - luma + brightness, 0, 255);
+                    pixels[p + 2] = (byte)Math.Clamp(red[tone] + r - luma + brightness, 0, 255);
                     pixels[p + 3] = 255;
                 }
             }

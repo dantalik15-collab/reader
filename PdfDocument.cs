@@ -4,7 +4,7 @@ using System.Runtime.InteropServices;
 namespace Reader;
 
 internal sealed record PageRaster(byte[] Pixels, int Width, int Height, double WidthInPoints, double HeightInPoints,
-    bool IsResolutionLimited, sbyte[]? TextAdjustments = null);
+    bool IsResolutionLimited, TextPixelAdjustment[]? TextAdjustments = null);
 
 internal sealed partial class PdfDocument : IDisposable
 {

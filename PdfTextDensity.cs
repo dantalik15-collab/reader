@@ -2,9 +2,11 @@ using System.Runtime.InteropServices;
 
 namespace Reader;
 
+internal readonly record struct TextPixelAdjustment(sbyte DensityGain, byte Contrast);
+
 internal sealed partial class PdfDocument
 {
-    public sbyte[] GetTextAdjustments(int index, PageRaster raster, CancellationToken token)
+    public TextPixelAdjustment[] GetTextAdjustments(int index, PageRaster raster, CancellationToken token)
     {
         byte[] backdrop;
         lock (NativeGate)
@@ -28,8 +30,8 @@ internal sealed partial class PdfDocument
         }
 
         // The difference already accounts for clipping, transparency and overlapping artwork.
-        // Cache a single signed adjustment per pixel. Its sign handles both dark and reversed type.
-        var adjustments = new sbyte[raster.Width * raster.Height];
+        // Keep the text contribution separate from the density curve so solid strokes can change brightness too.
+        var adjustments = new TextPixelAdjustment[raster.Width * raster.Height];
         for (int y = 0; y < raster.Height; y++)
         {
             token.ThrowIfCancellationRequested();
@@ -37,16 +39,29 @@ internal sealed partial class PdfDocument
             for (int i = y * raster.Width; i < end; i++)
             {
                 int offset = i * 4;
+                int blueDifference = raster.Pixels[offset] - backdrop[offset];
+                int greenDifference = raster.Pixels[offset + 1] - backdrop[offset + 1];
+                int redDifference = raster.Pixels[offset + 2] - backdrop[offset + 2];
+                if ((blueDifference | greenDifference | redDifference) == 0) continue;
+
                 int original = PaletteRenderer.Luminance(raster.Pixels, offset);
                 int background = PaletteRenderer.Luminance(backdrop, offset);
-                if (original == background) continue;
                 int difference = Math.Abs(background - original);
-                int span = background > original ? background : 255 - background;
-                double coverage = (double)difference / span;
-                // A smooth curve that peaks at half coverage and tapers at paper and solid ink.
-                double middle = coverage * (1 - coverage);
-                int gain = (int)Math.Round(4 * span * middle * middle);
-                adjustments[i] = (sbyte)(background > original ? -gain : gain);
+                int gain = 0;
+                if (difference > 0)
+                {
+                    int span = background > original ? background : 255 - background;
+                    double coverage = (double)difference / span;
+                    // A smooth curve that peaks at half coverage and tapers at paper and solid ink.
+                    double middle = coverage * (1 - coverage);
+                    gain = (int)Math.Round(4 * span * middle * middle);
+                }
+
+                // Colored glyphs can have the same luminance as their backdrop.
+                int colorContrast = Math.Max(Math.Abs(redDifference),
+                    Math.Max(Math.Abs(greenDifference), Math.Abs(blueDifference))) / 2;
+                int contrast = Math.Max(difference, colorContrast);
+                adjustments[i] = new((sbyte)(background > original ? -gain : gain), (byte)contrast);
             }
         }
         return adjustments;
