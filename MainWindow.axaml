@@ -21,11 +21,7 @@
           <ComboBoxItem Content="Графит"/><ComboBoxItem Content="Бумага"/><ComboBoxItem Content="Оригинал"/>
         </ComboBox>
         <ComboBox x:Name="ZoomBox" Grid.Column="3" MinWidth="136" AutomationProperties.Name="Масштаб"
-                  ToolTip.Tip="Масштаб (Ctrl + колесо)" SelectionChanged="ZoomChanged">
-          <ComboBoxItem Content="По ширине"/><ComboBoxItem Content="50%"/><ComboBoxItem Content="75%"/>
-          <ComboBoxItem Content="100%"/><ComboBoxItem Content="125%"/><ComboBoxItem Content="150%"/>
-          <ComboBoxItem Content="200%"/><ComboBoxItem Content="300%"/>
-        </ComboBox>
+                  ToolTip.Tip="Масштаб с шагом 5% (Ctrl + колесо)" MaxDropDownHeight="340" SelectionChanged="ZoomChanged"/>
       </Grid>
     </Border>
     <ScrollViewer x:Name="PageScroll" UseLayoutRounding="True" Grid.Row="1" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto">

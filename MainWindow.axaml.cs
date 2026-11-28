@@ -12,7 +12,7 @@ namespace Reader;
 
 public partial class MainWindow : Window
 {
-    private static readonly double[] ZoomLevels = [0, .5, .75, 1, 1.25, 1.5, 2, 3];
+    private static readonly int[] ZoomPercentages = [0, .. Enumerable.Range(10, 51).Select(step => step * 5)];
     private static readonly FilePickerFileType PdfType = new("Документы PDF")
     {
         Patterns = ["*.pdf"], MimeTypes = ["application/pdf"], AppleUniformTypeIdentifiers = ["com.adobe.pdf"]
@@ -26,6 +26,8 @@ public partial class MainWindow : Window
     private (int Page, RenderSize Size) cacheKey;
     private CancellationTokenSource? pending;
     private Bitmap? displayed;
+    private string? zoomSettingsFile;
+    private bool zoomModified;
     private int pageIndex;
     private bool ready, opening, closed, densityChanged;
     private double FitWidth => Math.Max(100, Math.Floor(PageScroll.Bounds.Width - 66));
@@ -37,6 +39,7 @@ public partial class MainWindow : Window
         PaletteBox.SelectedIndex = (int)LoadPalette();
         DensitySlider.Value = LoadDensity();
         DensityValue.Text = $"{DensitySlider.Value:0}%";
+        ZoomBox.ItemsSource = ZoomPercentages.Select(p => p == 0 ? "По ширине" : $"{p}%").ToArray();
         ZoomBox.SelectedIndex = 0;
         ready = true;
         PageScroll.SizeChanged += (_, e) =>
@@ -110,7 +113,12 @@ public partial class MainWindow : Window
             using var file = selection[0];
             var path = file.TryGetLocalPath() ?? throw new IOException("Выберите PDF на диске компьютера.");
             Status.Text = "Открываем книгу…";
-            var size = CurrentSize();
+            var settingsFile = BookZoom.SettingsFile(path);
+            int zoomIndex = settingsFile == zoomSettingsFile ? ZoomBox.SelectedIndex :
+                Array.IndexOf(ZoomPercentages, BookZoom.Read(settingsFile) ??
+                    (document == null ? ZoomPercentages[ZoomBox.SelectedIndex] : 0));
+            if (zoomIndex < 0) zoomIndex = 0;
+            var size = SizeForZoom(zoomIndex);
             candidate = await Task.Run(() => PdfDocument.Open(path));
             if (closed) return;
             var firstPage = await Task.Run(() => candidate.Render(0, size.PixelsPerPoint, size.FitWidth, default));
@@ -118,6 +126,10 @@ public partial class MainWindow : Window
 
             pending?.Cancel();
             var previous = document;
+            SaveBookZoom();
+            zoomSettingsFile = null;
+            ZoomBox.SelectedIndex = zoomIndex;
+            zoomSettingsFile = settingsFile;
             document = candidate;
             candidate = null;
             var oldBitmap = displayed;
@@ -149,9 +161,11 @@ public partial class MainWindow : Window
         }
     }
 
-    private RenderSize CurrentSize()
+    private RenderSize CurrentSize() => SizeForZoom(ZoomBox.SelectedIndex);
+
+    private RenderSize SizeForZoom(int index)
     {
-        var zoom = ZoomLevels[Math.Max(0, ZoomBox.SelectedIndex)];
+        double zoom = ZoomPercentages[Math.Max(0, index)] / 100.0;
         return zoom == 0 ? new(0, Math.Round(FitWidth * RenderScaling)) : new(zoom * 96 / 72 * RenderScaling, null);
     }
 
@@ -165,7 +179,7 @@ public partial class MainWindow : Window
             RenderOptions.SetBitmapInterpolationMode(PageImage, BitmapInterpolationMode.None);
             return;
         }
-        double zoom = ZoomLevels[Math.Max(0, ZoomBox.SelectedIndex)];
+        double zoom = ZoomPercentages[Math.Max(0, ZoomBox.SelectedIndex)] / 100.0;
         double width = zoom == 0 ? FitWidth : page.WidthInPoints * zoom * 96 / 72;
         PageImage.Width = Math.Round(width * RenderScaling) / RenderScaling;
         PageImage.Height = Math.Round(width * page.HeightInPoints / page.WidthInPoints * RenderScaling) / RenderScaling;
@@ -255,16 +269,33 @@ public partial class MainWindow : Window
         e.Handled = true;
     }
 
-    private void ZoomChanged(object? sender, SelectionChangedEventArgs e) => RequestRefresh();
+    private void ZoomChanged(object? sender, SelectionChangedEventArgs e)
+    {
+        if (zoomSettingsFile == null || ZoomBox.SelectedIndex < 0) return;
+        zoomModified = true;
+        RequestRefresh();
+    }
+
+    private void SaveBookZoom()
+    {
+        if (zoomModified && zoomSettingsFile != null)
+            BookZoom.Write(zoomSettingsFile, ZoomPercentages[ZoomBox.SelectedIndex]);
+        zoomModified = false;
+    }
 
     private void ZoomWheel(object? sender, PointerWheelEventArgs e)
     {
         if (!e.KeyModifiers.HasFlag(KeyModifiers.Control) || cachedPage == null || e.Delta.Y == 0) return;
         e.Handled = true;
-        double current = PageImage.Width / (cachedPage.WidthInPoints * 96 / 72);
-        int index = e.Delta.Y > 0 ? Array.FindIndex(ZoomLevels, z => z > current + .001) :
-            Array.FindLastIndex(ZoomLevels, z => z > 0 && z < current - .001);
-        if (index < 1) return;
+        int direction = Math.Sign(e.Delta.Y);
+        int index = ZoomBox.SelectedIndex + direction;
+        if (ZoomBox.SelectedIndex == 0)
+        {
+            double percent = FitWidth * 75 / cachedPage.WidthInPoints;
+            index = direction > 0 ? Array.FindIndex(ZoomPercentages, z => z > percent + .001)
+                                  : Array.FindLastIndex(ZoomPercentages, z => z > 0 && z < percent - .001);
+        }
+        if (index < 1 || index >= ZoomPercentages.Length) return;
         var point = e.GetPosition(PageImage);
         var cursor = e.GetPosition(PageScroll);
         double x = point.X / PageImage.Width, y = point.Y / PageImage.Height;
@@ -288,6 +319,7 @@ public partial class MainWindow : Window
 
     protected override void OnClosed(EventArgs e)
     {
+        SaveBookZoom();
         if (densityChanged)
         {
             try
