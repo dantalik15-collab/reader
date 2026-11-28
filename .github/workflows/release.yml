@@ -1,0 +1,58 @@
+name: Windows release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.404'
+
+      - name: Publish standalone x64 reader
+        run: >
+          dotnet publish Reader.csproj -c Release -r win-x64 --self-contained true
+          -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true
+          -p:EnableCompressionInSingleFile=true -p:DebugType=None -o dist
+
+      - name: Check packaged application starts
+        shell: pwsh
+        run: |
+          $reader = Start-Process ./dist/Reader.exe -PassThru
+          try {
+            $deadline = [DateTime]::UtcNow.AddSeconds(45)
+            do {
+              Start-Sleep -Milliseconds 250
+              $reader.Refresh()
+              if ($reader.HasExited) { throw "Reader exited with code $($reader.ExitCode)" }
+            } until ($reader.MainWindowTitle -eq 'Reader' -or [DateTime]::UtcNow -gt $deadline)
+            if ($reader.MainWindowTitle -ne 'Reader') { throw "Reader did not open its main window" }
+          } finally {
+            if (!$reader.HasExited) { $reader.Kill() }
+            $reader.Dispose()
+          }
+
+      - name: Publish GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $checksum = (Get-FileHash dist/Reader.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          Write-Output "Reader.exe SHA-256 $checksum"
+          $notes = @"
+          Скачайте **Reader.exe** для Windows x64 и нажмите **Открыть PDF…** или **Ctrl+O**. Среда .NET входит в сборку.
+
+          В верхней панели доступны палитры «Графит», «Бумага» и «Оригинал», масштаб 50–300% и режим «По ширине». В нижней панели можно ввести номер страницы.
+
+          SHA-256 Reader.exe: $checksum
+          "@
+          $notes | Set-Content -Encoding utf8 "$env:RUNNER_TEMP/release-notes.md"
+          gh release create $tag dist/Reader.exe THIRD-PARTY-NOTICES.txt --verify-tag --title "Reader $tag" --notes-file "$env:RUNNER_TEMP/release-notes.md"
