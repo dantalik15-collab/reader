@@ -19,8 +19,7 @@ public partial class MainWindow : Window
     };
     private static readonly string PalettePath = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Reader", "palette.txt");
-    private static readonly string DensityPath = Path.Combine(Path.GetDirectoryName(PalettePath)!, "density.txt");
-    private static readonly string BrightnessPath = Path.Combine(Path.GetDirectoryName(PalettePath)!, "brightness.txt");
+    private readonly Dictionary<ReadingPalette, (TextAppearance Loaded, TextAppearance Current)> textAppearances = [];
     private readonly record struct RenderSize(double PixelsPerPoint, double? FitWidth);
     private PdfDocument? document;
     private PageRaster? cachedPage;
@@ -30,7 +29,7 @@ public partial class MainWindow : Window
     private string? zoomSettingsFile;
     private bool zoomModified;
     private int pageIndex;
-    private bool ready, opening, closed, densityChanged, brightnessChanged;
+    private bool ready, opening, closed, restoringTextAppearance;
     private double FitWidth => Math.Max(100, Math.Floor(PageScroll.Bounds.Width - 66));
     private ReadingPalette SelectedPalette => (ReadingPalette)Math.Max(0, PaletteBox.SelectedIndex);
 
@@ -38,13 +37,9 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         PaletteBox.SelectedIndex = (int)LoadPalette();
-        DensitySlider.Value = LoadTextSetting(DensityPath, 0, 100, 60);
-        DensityValue.Text = $"{DensitySlider.Value:0}%";
         BrightnessSlider.Minimum = TextAppearance.MinimumBrightness;
         BrightnessSlider.Maximum = TextAppearance.MaximumBrightness;
-        BrightnessSlider.Value = LoadTextSetting(BrightnessPath, TextAppearance.MinimumBrightness,
-            TextAppearance.MaximumBrightness, TextAppearance.StandardBrightness);
-        BrightnessValue.Text = $"{BrightnessSlider.Value:0}%";
+        RestoreTextAppearance();
         ZoomBox.ItemsSource = ZoomPercentages.Select(p => p == 0 ? "По ширине" : $"{p}%").ToArray();
         ZoomBox.SelectedIndex = 0;
         ready = true;
@@ -79,24 +74,48 @@ public partial class MainWindow : Window
         return fallback;
     }
 
-    private void DensityChanged(object? sender, RangeBaseValueChangedEventArgs e)
+    private static string TextSettingPath(ReadingPalette palette, string setting)
     {
-        if (!ready) return;
-        densityChanged = true;
-        DensityValue.Text = $"{e.NewValue:0}%";
-        RefreshTextAppearance();
+        // Keep the existing filenames for Graphite so upgrades retain the user's settings.
+        string prefix = palette == ReadingPalette.Paper ? "paper-" : "";
+        return Path.Combine(Path.GetDirectoryName(PalettePath)!, prefix + setting + ".txt");
     }
 
-    private void BrightnessChanged(object? sender, RangeBaseValueChangedEventArgs e)
+    private void RestoreTextAppearance()
     {
-        if (!ready) return;
-        brightnessChanged = true;
-        BrightnessValue.Text = $"{e.NewValue:0}%";
-        RefreshTextAppearance();
+        var palette = SelectedPalette;
+        if (palette == ReadingPalette.Original) return;
+        if (!textAppearances.TryGetValue(palette, out var settings))
+        {
+            int density = LoadTextSetting(TextSettingPath(palette, "density"), 0, 100,
+                palette == ReadingPalette.Paper ? 0 : 60);
+            int brightness = LoadTextSetting(TextSettingPath(palette, "brightness"), TextAppearance.MinimumBrightness,
+                TextAppearance.MaximumBrightness, TextAppearance.StandardBrightness);
+            var loaded = new TextAppearance(density, brightness);
+            textAppearances[palette] = settings = (loaded, loaded);
+        }
+
+        restoringTextAppearance = true;
+        DensitySlider.Value = settings.Current.Density;
+        BrightnessSlider.Value = settings.Current.Brightness;
+        restoringTextAppearance = false;
+        UpdateTextAppearanceLabels();
     }
 
-    private void RefreshTextAppearance()
+    private void UpdateTextAppearanceLabels()
     {
+        DensityValue.Text = $"{DensitySlider.Value:0}%";
+        BrightnessValue.Text = $"{BrightnessSlider.Value:0}%";
+    }
+
+    private void TextAppearanceChanged(object? sender, RangeBaseValueChangedEventArgs e)
+    {
+        if (!ready || restoringTextAppearance || SelectedPalette == ReadingPalette.Original) return;
+        var palette = SelectedPalette;
+        var settings = textAppearances[palette];
+        textAppearances[palette] = (settings.Loaded,
+            new TextAppearance((int)DensitySlider.Value, (int)BrightnessSlider.Value));
+        UpdateTextAppearanceLabels();
         bool canRecolor = cachedPage?.TextAdjustments != null && cacheKey == (pageIndex, CurrentSize());
         RequestRefresh(immediate: canRecolor);
     }
@@ -110,7 +129,8 @@ public partial class MainWindow : Window
             File.WriteAllText(PalettePath, SelectedPalette.ToString());
         }
         catch (Exception error) when (error is UnauthorizedAccessException or IOException) { }
-        TextControls.IsVisible = document != null && SelectedPalette == ReadingPalette.Graphite;
+        RestoreTextAppearance();
+        TextControls.IsVisible = document != null && SelectedPalette != ReadingPalette.Original;
         RequestRefresh();
     }
 
@@ -163,7 +183,7 @@ public partial class MainWindow : Window
             Title = file.Name + " — Reader";
             EmptyHint.IsVisible = false;
             Navigation.IsVisible = true;
-            TextControls.IsVisible = SelectedPalette == ReadingPalette.Graphite;
+            TextControls.IsVisible = SelectedPalette != ReadingPalette.Original;
             UpdateNavigation();
             RequestRefresh(immediate: true);
             if (previous != null) await Task.Run(previous.Dispose);
@@ -234,7 +254,7 @@ public partial class MainWindow : Window
                 cachedPage = page;
                 cacheKey = (index, size);
             }
-            if (palette == ReadingPalette.Graphite && appearance.NeedsTextAdjustments && page.TextAdjustments == null)
+            if (appearance.AppliesTo(palette) && page.TextAdjustments == null)
             {
                 var adjustments = await Task.Run(() => active.GetTextAdjustments(index, page, token), token);
                 token.ThrowIfCancellationRequested();
@@ -350,8 +370,13 @@ public partial class MainWindow : Window
     protected override void OnClosed(EventArgs e)
     {
         SaveBookZoom();
-        if (densityChanged) SaveTextSetting(DensityPath, (int)DensitySlider.Value);
-        if (brightnessChanged) SaveTextSetting(BrightnessPath, (int)BrightnessSlider.Value);
+        foreach (var (palette, (loaded, current)) in textAppearances)
+        {
+            if (loaded.Density != current.Density)
+                SaveTextSetting(TextSettingPath(palette, "density"), current.Density);
+            if (loaded.Brightness != current.Brightness)
+                SaveTextSetting(TextSettingPath(palette, "brightness"), current.Brightness);
+        }
         closed = true;
         pending?.Cancel();
         document?.Dispose();

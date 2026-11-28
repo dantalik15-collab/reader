@@ -12,7 +12,8 @@ internal readonly record struct TextAppearance(int Density, int Brightness)
     public const int StandardBrightness = 100;
     public const int MaximumBrightness = 120;
 
-    public bool NeedsTextAdjustments => Density > 0 || Brightness != StandardBrightness;
+    public bool AppliesTo(ReadingPalette palette) =>
+        palette != ReadingPalette.Original && (Density > 0 || Brightness != StandardBrightness);
 }
 
 internal static class PaletteRenderer
@@ -35,9 +36,7 @@ internal static class PaletteRenderer
                 green[i] = (byte)(ink.G + (paper.G - ink.G) * i / 255);
                 red[i] = (byte)(ink.R + (paper.R - ink.R) * i / 255);
             }
-            var adjustments = palette == ReadingPalette.Graphite && appearance.NeedsTextAdjustments
-                ? page.TextAdjustments
-                : null;
+            var adjustments = appearance.AppliesTo(palette) ? page.TextAdjustments : null;
             Span<int> densityGain = stackalloc int[129];
             Span<int> brightnessOffset = stackalloc int[256];
             if (adjustments is { Length: > 0 })
@@ -45,7 +44,9 @@ internal static class PaletteRenderer
                 for (int step = -64; step <= 64; step++)
                     densityGain[step + 64] = (int)Math.Round(step * appearance.Density / 100.0);
 
-                double offset = (appearance.Brightness - TextAppearance.StandardBrightness) * (ink.G - paper.G) / 100.0;
+                // A higher brightness makes the ink lighter in both light and dark palettes.
+                double offset = (appearance.Brightness - TextAppearance.StandardBrightness)
+                    * Math.Abs(ink.G - paper.G) / 100.0;
                 for (int contrast = 0; contrast < brightnessOffset.Length; contrast++)
                     brightnessOffset[contrast] = (int)Math.Round(offset * contrast / 255);
             }
